@@ -1,0 +1,100 @@
+---
+title: Claude Code multi-agent setup — RFQ platform (Laravel)
+config:
+  flowchart:
+    wrappingWidth: 700
+    nodeSpacing: 30
+    rankSpacing: 90
+  themeCSS: ".hook .nodeLabel, .hook .nodeLabel p { text-align: left !important; display: block; } .hook .nodeLabel p b:first-child { display: block; text-align: center; margin-bottom: 4px; }"
+---
+%% Orchestrator–worker setup of Claude Code subagents, hooks and CI, written for readers who know agents
+%% but not this project. Source of truth: .claude/docs/agents.md, .claude/agents/*.md (frontmatter:
+%% tools, model, isolation, skills, hooks), .claude/settings.json and .github/workflows/ci.yml.
+flowchart LR
+    U["👤 <b>Ionuț</b> — developer, product owner, human in the loop<br/>sets the task<br/>answers product questions<br/>tests by hand<br/>merges every pull request<br/>decides when to deploy"]
+
+    O["🧭 <b>Orchestrator</b> — main Claude Code session<br/>orchestrator–worker pattern<br/>picks 1–2 subagents per task, by risk tier<br/>writes each one a self-contained brief<br/>verifies every diff and report, drops false positives<br/>max 2 review rounds, then escalates to the human<br/>opens the pull request"]
+
+    subgraph BUILD["✏️ Build — the only agents with write tools"]
+        IMP["<b>implementer</b> · Opus · isolation: worktree<br/>one task end to end: backend, UI, tests<br/>tools: Read, Edit, Write, Grep, Glob, Bash, Skill<br/>own Stop hooks: migration, listener, audit-log checks"]
+        TW["<b>test-writer</b> · Opus · skill: write-feature-test<br/>writes tests from the spec, never from the implementation,<br/>so a misread requirement fails red instead of passing"]
+    end
+
+    subgraph CHECK["🔍 Review — read-only tool allowlist, diff vs dev"]
+        REV["<b>reviewer</b> · Opus · skill: rfq-review-conventions<br/>project rules · correctness · missing tests<br/>structured findings: severity · file · line<br/>a weakened or deleted test is a blocker"]
+        SEC["<b>security-auditor</b> · Opus<br/>authz / IDOR · mass assignment · file access<br/>rate limits · XSS · data leaks before contract award<br/>spawned only when auth, routes, files or tokens change"]
+        MIG["<b>migration-reviewer</b> · Opus · skill: add-data-migration<br/>safe on production data · table locks · backfills<br/>rollback path · manual deploy steps"]
+    end
+
+    subgraph RUN["🧪 Tests — the only agent allowed to run them"]
+        TR["<b>test-runner</b> · Sonnet — cheaper model for mechanical work<br/>runs the suite only when the human asks<br/>triages each failure: code bug · test bug · flaky<br/>returns conclusions, never raw logs"]
+    end
+
+    subgraph COPY["✉️ Public page copy — no shell, isolated context"]
+        CR["<b>copy-reviewer</b> · Opus · tools: Read, Grep, Glob<br/>the public pages: home, about, pricing<br/>gets only the page, never the discussion behind it<br/>reads it as a stranger would: is it clear, is every claim true?"]
+    end
+
+    subgraph PH["🪝 Project hooks — deterministic guardrails in every session, agents included"]
+        direction TB
+        H_START["<b>SessionStart</b><b>session-start-state</b> — shows unmerged, uncommitted and leftover work<br/><b>post-compact-reminder</b> — restates the house rules after context compaction"]
+        H_PRE["<b>PreToolUse — deny or ask</b><b>session-guard</b> — blocks wiping a database; asks before discarding work,<br/>touching production or pushing to main<br/><b>convention-guard</b> — blocks an edit that breaks a house rule"]
+        H_POST["<b>PostToolUse</b><b>post-edit</b> — syntax check on every edited PHP, JS and CSS file; migration rules<br/><b>ticket-close-reminder</b> — a commit that fixes a tracked issue must also mark it closed"]
+        H_STOP["<b>Stop — exit 2 keeps the agent working until fixed</b><b>blade-lint-gate</b> — every page template must compile to valid PHP<br/><b>migration-register-check</b> — every new migration is listed for the production deploy<br/><b>listener-registration-check</b> — every new event listener is registered, or it never runs<br/><b>audit-event-docs-check</b> — every event written to the audit log has its fields documented"]
+        H_START --> H_PRE --> H_POST --> H_STOP
+    end
+
+    G{{"🛡️ <b>agent-guard</b> — PreToolUse hook in every agent's frontmatter<br/>denies deploy, git push, remote shells, reading secrets (.env),<br/>destructive DB commands and test runs (test-runner excepted)"}}
+
+    PR[["🔀 <b>Pull request into dev</b><br/>one per task, or one per batch of small fixes<br/>merge commit, never squash · only the human merges<br/><i>docs and agent config go straight to dev</i>"]]
+
+    subgraph CI["⚙️ CI — GitHub Actions on every pull request · reports, never merges"]
+        direction TB
+        LINT["<b>Lint</b><br/>PHP syntax · page templates compile<br/>front-end build"]
+        FT["<b>Feature tests</b><br/>real Postgres + Redis<br/>applies the pull request's new migrations<br/>runs the whole suite in parallel"]
+        LINT -->|"then"| FT
+    end
+
+    U -->|"task / list of fixes"| O
+    O -.->|"product question"| U
+
+    O <-->|"brief ⇄ branch + diff<br/>fixes go back in one message · 2 rounds at most"| IMP
+    O <-->|"spec ⇄ tests"| TW
+    O <-->|"diff ⇄ findings"| REV
+    O <-->|"diff ⇄ findings"| SEC
+    O <-->|"diff ⇄ findings"| MIG
+    O <-->|"test run or failed CI ⇄ diagnosis"| TR
+    O <-->|"draft ⇄ line-by-line notes"| CR
+
+    O ==>|"opens"| PR
+    PR ==>|"starts"| LINT
+    FT -.->|"✅ / ❌ — checked before the PR is called ready"| O
+    O ==>|"PR ready, with the CI result"| U
+    U ==>|"merges"| PR
+
+    BUILD -.- G
+    CHECK -.- G
+    RUN -.- G
+    COPY -.- G
+    G -.-|"+ the project hooks<br/>in every session"| PH
+
+    classDef human fill:#FFF7ED,stroke:#F97316,stroke-width:2px,color:#7C2D12
+    classDef orch fill:#EEF2FF,stroke:#4F46E5,stroke-width:2px,color:#312E81
+    classDef build fill:#F0FDF4,stroke:#34C759,color:#14532D
+    classDef check fill:#FAF0FF,stroke:#BF5AF2,color:#581C87
+    classDef run fill:#EFF6FF,stroke:#007AFF,color:#1E3A8A
+    classDef copy fill:#FEFCE8,stroke:#EAB308,color:#713F12
+    classDef guard fill:#FEF2F2,stroke:#DC2626,color:#7F1D1D
+    classDef hook fill:#FEF2F2,stroke:#DC2626,color:#7F1D1D
+    classDef ci fill:#F1F5F9,stroke:#0F172A,color:#0F172A
+    classDef pr fill:#F8FAFC,stroke:#475569,stroke-width:2px,color:#0F172A
+
+    class U human
+    class O orch
+    class IMP,TW build
+    class REV,SEC,MIG check
+    class TR run
+    class CR copy
+    class G guard
+    class H_START,H_PRE,H_POST,H_STOP hook
+    class PR pr
+    class LINT,FT ci

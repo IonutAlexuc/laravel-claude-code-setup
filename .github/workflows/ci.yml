@@ -1,0 +1,180 @@
+# CI for the RFQ platform (2026-12-06).
+#
+# Runs on every pull request into `dev`, and by hand from the Actions tab.
+# Not on every push to a branch: agents commit work in progress, and the
+# suite is meant to run once the change is ready (CLAUDE.md § Agents → Tests).
+# Merging stays a human decision. CI only reports.
+#
+#   lint   php -l, composer validate, the compiled-view lint gate, vite build
+#   tests  the Feature suite in parallel against Postgres 16
+#
+# The test database cannot be built with `migrate:fresh` (CODE-020: a
+# migration depends on seeded category rows), so `tests` restores a fixture:
+# tests/ci/schema.sql + tests/ci/seed.sql (schema + lookup tables + the
+# migrations table, no user data), then runs `migrate` so the migrations a
+# pull request adds run on top of it. Regenerating the fixture:
+# docs/dev_environment.md § 5.
+
+name: CI
+
+on:
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PHP_VERSION: '8.3'
+  PHP_EXTENSIONS: pdo, pdo_pgsql, pgsql, gd, zip, exif, bcmath, intl, pcntl, redis
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          extensions: ${{ env.PHP_EXTENSIONS }}
+          coverage: none
+
+      - name: Validate composer.json
+        run: composer validate --no-check-publish
+
+      - name: Composer cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.composer/cache/files
+          key: composer-${{ runner.os }}-${{ hashFiles('composer.lock') }}
+          restore-keys: composer-${{ runner.os }}-
+
+      - name: Install PHP dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: PHP syntax (php -l)
+        # stdout ("No syntax errors detected") is dropped; parse errors go to
+        # stderr and stay in the log. xargs exits non-zero if any file fails.
+        run: |
+          find app bootstrap config database routes tests -name '*.php' -print0 \
+            | xargs -0 -n 1 -P "$(nproc)" php -l > /dev/null
+
+      - name: Prepare .env
+        run: |
+          cp .env.example .env
+          php artisan key:generate --no-interaction
+
+      # CLAUDE.md § Testing: view:cache is not a syntax check. Same gate as
+      # .claude/hooks/blade-lint-gate.sh: compile every view, then lint the PHP.
+      - name: Compiled-view lint gate
+        run: |
+          php artisan view:clear
+          php artisan view:cache
+          fail=0
+          for f in storage/framework/views/*.php; do
+            if ! out="$(php -l "$f" 2>&1)"; then
+              echo "LINT FAIL: $f"
+              echo "$out" | head -3
+              grep -m1 -o 'PATH [^ ]*' "$f" || true
+              fail=1
+            fi
+          done
+          echo "Linted $(ls storage/framework/views/*.php | wc -l) compiled views."
+          exit $fail
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Front-end build (vite)
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+  tests:
+    name: Feature tests
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: rfq_user
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: rfq_testing
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U rfq_user -d rfq_testing"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+
+    # Real env vars win over the <env> values in phpunit.xml (none is
+    # force="true") and over .env, so these point the suite at the services.
+    env:
+      APP_ENV: testing
+      DB_HOST: 127.0.0.1
+      DB_PORT: 5432
+      DB_DATABASE: rfq_testing
+      DB_USERNAME: rfq_user
+      DB_PASSWORD: secret
+      REDIS_HOST: 127.0.0.1
+      REDIS_PASSWORD: ''
+      REDIS_PORT: 6379
+      PGPASSWORD: secret
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          extensions: ${{ env.PHP_EXTENSIONS }}
+          coverage: none
+
+      - name: Composer cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.composer/cache/files
+          key: composer-${{ runner.os }}-${{ hashFiles('composer.lock') }}
+          restore-keys: composer-${{ runner.os }}-
+
+      - name: Install PHP dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Prepare .env
+        run: |
+          cp .env.example .env
+          php artisan key:generate --no-interaction
+
+      - name: Restore the test database fixture
+        run: |
+          psql -h 127.0.0.1 -U rfq_user -d rfq_testing -q -v ON_ERROR_STOP=1 -f tests/ci/schema.sql
+          psql -h 127.0.0.1 -U rfq_user -d rfq_testing -q -v ON_ERROR_STOP=1 -f tests/ci/seed.sql
+          psql -h 127.0.0.1 -U rfq_user -d rfq_testing -At \
+            -c "select 'migrations in fixture: ' || count(*) from migrations"
+
+      # The pull request's own migrations run here, on top of the fixture —
+      # the forward path production takes (docs/production_migrations.md).
+      - name: Run new migrations
+        run: php artisan migrate --force --no-interaction
+
+      # Each worker clones rfq_testing (ParallelTestingServiceProvider), so
+      # nothing may hold a connection to it from here on.
+      - name: Feature suite (parallel)
+        run: php artisan test --parallel --processes="$(nproc)"
